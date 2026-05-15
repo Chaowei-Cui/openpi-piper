@@ -27,9 +27,12 @@ class AlohaInputs(transforms.DataTransformFn):
 
     Expected inputs:
     - images: dict[name, img] where img is [channel, height, width]. name must be in EXPECTED_CAMERAS.
-    - state: [14]
-    - actions: [action_horizon, 14]
+    - state: [state_action_dim]
+    - actions: [action_horizon, state_action_dim]
     """
+
+    # External state/action dimension used by the client protocol.
+    state_action_dim: int = 14
 
     # If true, this will convert the joint and gripper values from the standard Aloha space to
     # the space used by the pi internal runtime which was used to train the base model.
@@ -41,6 +44,7 @@ class AlohaInputs(transforms.DataTransformFn):
 
     def __call__(self, data: dict) -> dict:
         data = _decode_aloha(data, adapt_to_pi=self.adapt_to_pi)
+        _validate_state_action_dim(data["state"], self.state_action_dim, name="state")
 
         in_images = data["images"]
         if set(in_images) - set(self.EXPECTED_CAMERAS):
@@ -78,6 +82,7 @@ class AlohaInputs(transforms.DataTransformFn):
         # Actions are only available during training.
         if "actions" in data:
             actions = np.asarray(data["actions"])
+            _validate_state_action_dim(actions, self.state_action_dim, name="actions")
             actions = _encode_actions_inv(actions, adapt_to_pi=self.adapt_to_pi)
             inputs["actions"] = actions
 
@@ -91,13 +96,16 @@ class AlohaInputs(transforms.DataTransformFn):
 class AlohaOutputs(transforms.DataTransformFn):
     """Outputs for the Aloha policy."""
 
+    # External state/action dimension used by the client protocol.
+    state_action_dim: int = 14
+
     # If true, this will convert the joint and gripper values from the standard Aloha space to
     # the space used by the pi internal runtime which was used to train the base model.
     adapt_to_pi: bool = True
 
     def __call__(self, data: dict) -> dict:
-        # Only return the first 14 dims.
-        actions = np.asarray(data["actions"][:, :14])
+        # Only return the external action dimensions expected by the client.
+        actions = np.asarray(data["actions"][:, : self.state_action_dim])
         return {"actions": _encode_actions(actions, adapt_to_pi=self.adapt_to_pi)}
 
 
@@ -180,6 +188,8 @@ def _decode_aloha(data: dict, *, adapt_to_pi: bool = False) -> dict:
 
 def _decode_state(state: np.ndarray, *, adapt_to_pi: bool = False) -> np.ndarray:
     if adapt_to_pi:
+        if state.shape[-1] != 14:
+            raise ValueError(f"adapt_to_pi=True requires 14-dim joint state, got shape {state.shape}")
         # Flip the joints.
         state = _joint_flip_mask() * state
         # Reverse the gripper transformation that is being applied by the Aloha runtime.
@@ -189,6 +199,8 @@ def _decode_state(state: np.ndarray, *, adapt_to_pi: bool = False) -> np.ndarray
 
 def _encode_actions(actions: np.ndarray, *, adapt_to_pi: bool = False) -> np.ndarray:
     if adapt_to_pi:
+        if actions.shape[-1] != 14:
+            raise ValueError(f"adapt_to_pi=True requires 14-dim joint actions, got shape {actions.shape}")
         # Flip the joints.
         actions = _joint_flip_mask() * actions
         actions[:, [6, 13]] = _gripper_from_angular(actions[:, [6, 13]])
@@ -197,6 +209,14 @@ def _encode_actions(actions: np.ndarray, *, adapt_to_pi: bool = False) -> np.nda
 
 def _encode_actions_inv(actions: np.ndarray, *, adapt_to_pi: bool = False) -> np.ndarray:
     if adapt_to_pi:
+        if actions.shape[-1] != 14:
+            raise ValueError(f"adapt_to_pi=True requires 14-dim joint actions, got shape {actions.shape}")
         actions = _joint_flip_mask() * actions
         actions[:, [6, 13]] = _gripper_from_angular_inv(actions[:, [6, 13]])
     return actions
+
+
+def _validate_state_action_dim(value: np.ndarray, expected_dim: int, *, name: str) -> None:
+    actual_dim = int(np.asarray(value).shape[-1])
+    if actual_dim != expected_dim:
+        raise ValueError(f"Expected {name} last dim to be {expected_dim}, got shape {np.asarray(value).shape}")

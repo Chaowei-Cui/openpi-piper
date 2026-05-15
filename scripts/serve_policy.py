@@ -1,8 +1,13 @@
+#  uv run scripts/serve_policy.py --env ALOHA --default_prompt='clean the table' --print-obs-full
+
 import dataclasses
 import enum
 import logging
+import pprint
 import socket
+from typing import Any
 
+import numpy as np
 import tyro
 
 from openpi.policies import policy as _policy
@@ -50,6 +55,10 @@ class Args:
     port: int = 8000
     # Record the policy's behavior for debugging.
     record: bool = False
+    # Print observations received from the websocket client before running inference.
+    print_obs: bool = False
+    # Print full observation values. By default, large arrays are summarized.
+    print_obs_full: bool = False
 
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
@@ -59,7 +68,7 @@ class Args:
 DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
     EnvMode.ALOHA: Checkpoint(
         config="pi05_aloha",
-        dir="gs://openpi-assets/checkpoints/pi05_base",
+        dir="/home/shu/pi05_models/19999",
     ),
     EnvMode.ALOHA_SIM: Checkpoint(
         config="pi0_aloha_sim",
@@ -96,6 +105,43 @@ def create_policy(args: Args) -> _policy.Policy:
             return create_default_policy(args.env, default_prompt=args.default_prompt)
 
 
+class PrintObsPolicy(_policy.BasePolicy):
+    def __init__(self, policy: _policy.BasePolicy, *, full: bool = False) -> None:
+        self._policy = policy
+        self._full = full
+        self._step = 0
+
+    def infer(self, obs: dict) -> dict:  # type: ignore[override]
+        self._step += 1
+        if self._full:
+            logging.info("Client obs step %d:\n%s", self._step, pprint.pformat(obs, width=120))
+        else:
+            logging.info("Client obs step %d:\n%s", self._step, pprint.pformat(_summarize_obs(obs), width=120))
+        return self._policy.infer(obs)
+
+    def reset(self) -> None:
+        self._policy.reset()
+
+
+def _summarize_obs(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _summarize_obs(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_summarize_obs(item) for item in value)
+    if isinstance(value, np.ndarray):
+        summary: dict[str, Any] = {
+            "type": "ndarray",
+            "shape": value.shape,
+            "dtype": str(value.dtype),
+        }
+        if value.size and np.issubdtype(value.dtype, np.number):
+            summary["min"] = float(np.min(value))
+            summary["max"] = float(np.max(value))
+            summary["mean"] = float(np.mean(value))
+        return summary
+    return value
+
+
 def main(args: Args) -> None:
     policy = create_policy(args)
     policy_metadata = policy.metadata
@@ -103,6 +149,8 @@ def main(args: Args) -> None:
     # Record the policy's behavior.
     if args.record:
         policy = _policy.PolicyRecorder(policy, "policy_records")
+    if args.print_obs or args.print_obs_full:
+        policy = PrintObsPolicy(policy, full=args.print_obs_full)
 
     hostname = socket.gethostname()
     local_ip = socket.gethostbyname(hostname)
